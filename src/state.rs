@@ -29,6 +29,10 @@ pub enum AppEvent {
     PickerPaneOpened {
         pane_id: u32,
     },
+    PickerOpenFailed,
+    PaneClosed {
+        pane_id: u32,
+    },
     CommandPaneExited {
         pane_id: u32,
         exit_code: Option<i32>,
@@ -126,6 +130,29 @@ impl SessionizerState {
                 }
                 Vec::new()
             }
+            AppEvent::PickerOpenFailed => {
+                if matches!(self.phase, Phase::PickerOpen { .. }) {
+                    self.phase = Phase::Idle;
+                    vec![Action::LogError {
+                        message: "failed to open floating fzf pane".to_string(),
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
+            AppEvent::PaneClosed { pane_id } => {
+                if matches!(
+                    self.phase,
+                    Phase::PickerOpen {
+                        pane_id: Some(open_id),
+                        ..
+                    } if open_id == pane_id
+                ) {
+                    self.phase = Phase::Idle;
+                    self.last_closed_pane_id = Some(pane_id);
+                }
+                Vec::new()
+            }
             AppEvent::CommandPaneExited {
                 pane_id,
                 exit_code,
@@ -137,11 +164,16 @@ impl SessionizerState {
 
     fn on_permissions(&mut self, granted: bool) -> Vec<Action> {
         if !granted {
+            let should_hide = std::mem::take(&mut self.direct_launch);
             self.pending_open = false;
-            self.direct_launch = false;
-            return vec![Action::LogError {
+            let mut actions = Vec::new();
+            if should_hide {
+                actions.push(Action::HideSelf);
+            }
+            actions.push(Action::LogError {
                 message: "required Zellij permissions were denied".to_string(),
-            }];
+            });
+            return actions;
         }
 
         if !matches!(self.phase, Phase::AwaitingPermissions) {
@@ -178,7 +210,13 @@ impl SessionizerState {
                 actions.push(self.start_scan());
                 actions
             }
-            Phase::Scanning { .. } | Phase::PickerOpen { .. } => Vec::new(),
+            Phase::Scanning { .. } | Phase::PickerOpen { .. } => {
+                if is_direct_launch {
+                    vec![Action::HideSelf]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 
@@ -558,5 +596,63 @@ mod tests {
             actions.as_slice(),
             [Action::LogError { .. }, Action::ClosePane { pane_id: 56 }]
         ));
+    }
+
+    #[test]
+    fn picker_open_failed_and_pane_closed_reset_to_idle() {
+        let mut st = SessionizerState::new(test_config());
+        st.handle(AppEvent::PermissionsResult { granted: true });
+        st.handle(sample_sessions());
+
+        st.handle(AppEvent::OpenRequested);
+        st.handle(AppEvent::ScanFinished {
+            request_id: 1,
+            stdout: String::new(),
+        });
+        let failed = st.handle(AppEvent::PickerOpenFailed);
+        assert!(matches!(failed.as_slice(), [Action::LogError { .. }]));
+
+        let retry = st.handle(AppEvent::OpenRequested);
+        assert!(matches!(
+            retry.as_slice(),
+            [Action::RunScan { request_id: 2, .. }]
+        ));
+
+        st.handle(AppEvent::ScanFinished {
+            request_id: 2,
+            stdout: String::new(),
+        });
+        st.handle(AppEvent::PickerPaneOpened { pane_id: 77 });
+        let closed = st.handle(AppEvent::PaneClosed { pane_id: 77 });
+        assert!(closed.is_empty());
+
+        let reopen = st.handle(AppEvent::OpenRequested);
+        assert!(matches!(
+            reopen.as_slice(),
+            [Action::RunScan { request_id: 3, .. }]
+        ));
+    }
+
+    #[test]
+    fn direct_launch_always_hides_self_when_busy_or_denied() {
+        let mut denied = SessionizerState::new(test_config());
+        assert!(denied.handle(AppEvent::DirectLaunch).is_empty());
+        let actions = denied.handle(AppEvent::PermissionsResult { granted: false });
+        assert!(matches!(
+            actions.as_slice(),
+            [Action::HideSelf, Action::LogError { .. }]
+        ));
+
+        let mut st = SessionizerState::new(test_config());
+        st.handle(AppEvent::PermissionsResult { granted: true });
+        st.handle(sample_sessions());
+        st.handle(AppEvent::OpenRequested);
+        assert_eq!(st.handle(AppEvent::DirectLaunch), vec![Action::HideSelf]);
+
+        st.handle(AppEvent::ScanFinished {
+            request_id: 1,
+            stdout: String::new(),
+        });
+        assert_eq!(st.handle(AppEvent::DirectLaunch), vec![Action::HideSelf]);
     }
 }

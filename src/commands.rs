@@ -68,9 +68,9 @@ scan_one() {
                 i=$((i + 1))
             done
             if [ "$has_ex" -eq 1 ]; then
-                find "$root" -mindepth 2 -maxdepth "$((max_depth + 1))" \( "$@" \) -prune -o -name .git -print 2>/dev/null | sed 's|/.git/*$||'
+                find -H "$root" -mindepth 2 -maxdepth "$((max_depth + 1))" \( "$@" \) -prune -o -name .git -print 2>/dev/null | sed 's|/.git/*$||'
             else
-                find "$root" -mindepth 2 -maxdepth "$((max_depth + 1))" -name .git -print 2>/dev/null | sed 's|/.git/*$||'
+                find -H "$root" -mindepth 2 -maxdepth "$((max_depth + 1))" -name .git -print 2>/dev/null | sed 's|/.git/*$||'
             fi
         else
             n=$#
@@ -90,7 +90,7 @@ scan_one() {
             else
                 set -- -name '.*'
             fi
-            find "$root" -mindepth 1 -maxdepth "$max_depth" \( "$@" \) -prune -o -type d -print 2>/dev/null
+            find -H "$root" -mindepth 1 -maxdepth "$max_depth" \( "$@" \) -prune -o -type d -print 2>/dev/null
         fi
     fi
 }
@@ -307,5 +307,75 @@ mod tests {
         assert_eq!(git_lines, vec![expected_backend]);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_fallback_traverses_symlinked_search_root() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "zellij-sessionizer-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_root = base.join("real");
+        let link_root = base.join("link_projects");
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(real_root.join("backend/.git")).unwrap();
+        fs::create_dir_all(real_root.join("client")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        symlink(&real_root, &link_root).unwrap();
+        for tool in ["find", "sed", "sh"] {
+            symlink(format!("/usr/bin/{tool}"), bin_dir.join(tool)).unwrap();
+        }
+
+        let mut map = BTreeMap::new();
+        map.insert("search_paths".into(), link_root.to_string_lossy().into());
+        map.insert("max_depth".into(), "1".into());
+        let cfg = Config::from_map(&map, None);
+
+        let cmd = build_scan_command(&cfg);
+        let out = Command::new(&cmd.program)
+            .args(&cmd.args)
+            .env("PATH", &bin_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|s| s.trim_end_matches('/').to_string())
+            .collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            vec![
+                link_root.join("backend").to_string_lossy().to_string(),
+                link_root.join("client").to_string_lossy().to_string(),
+            ]
+        );
+
+        map.insert("only_git_repos".into(), "true".into());
+        let git_cfg = Config::from_map(&map, None);
+        let git_cmd = build_scan_command(&git_cfg);
+        let git_out = Command::new(&git_cmd.program)
+            .args(&git_cmd.args)
+            .env("PATH", &bin_dir)
+            .output()
+            .unwrap();
+        assert!(git_out.status.success());
+        let git_lines: Vec<String> = String::from_utf8_lossy(&git_out.stdout)
+            .lines()
+            .map(|s| s.trim_end_matches('/').to_string())
+            .collect();
+        assert_eq!(
+            git_lines,
+            vec![link_root.join("backend").to_string_lossy().to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

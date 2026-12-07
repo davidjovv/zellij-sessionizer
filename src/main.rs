@@ -50,10 +50,13 @@ impl Plugin {
                     context.insert("role".to_string(), PICKER_ROLE.to_string());
                     context.insert("token".to_string(), token);
 
-                    if let Some(PaneId::Terminal(pane_id)) =
-                        open_command_pane_floating(cmd, coords, context)
-                    {
-                        self.dispatch(AppEvent::PickerPaneOpened { pane_id });
+                    match open_command_pane_floating(cmd, coords, context) {
+                        Some(PaneId::Terminal(pane_id)) => {
+                            self.dispatch(AppEvent::PickerPaneOpened { pane_id });
+                        }
+                        _ => {
+                            self.dispatch(AppEvent::PickerOpenFailed);
+                        }
                     }
                 }
                 Action::ClosePane { pane_id } => close_terminal_pane(pane_id),
@@ -102,6 +105,7 @@ impl ZellijPlugin for Plugin {
             EventType::SessionUpdate,
             EventType::RunCommandResult,
             EventType::CommandPaneExited,
+            EventType::PaneClosed,
         ]);
     }
 
@@ -160,6 +164,9 @@ impl ZellijPlugin for Plugin {
                     role: context.get("role").cloned(),
                     token: context.get("token").cloned(),
                 });
+            }
+            Event::PaneClosed(PaneId::Terminal(pane_id)) => {
+                self.dispatch(AppEvent::PaneClosed { pane_id });
             }
             _ => {}
         }
